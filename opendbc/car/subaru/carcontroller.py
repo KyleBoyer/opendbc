@@ -4,6 +4,7 @@ from opendbc.car import Bus, make_tester_present_msg, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
+from opendbc.car.subaru.override_release import TORQUE_BLEND_RESUME_AUTHORITY, OverrideRelease, blend_target
 from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 GearShifter = structs.CarState.GearShifter
@@ -90,6 +91,7 @@ class CarController(CarControllerBase):
 
     self.lkas_angle_yield = False
     self.driver_override = False
+    self.override_release = OverrideRelease()
 
     self.experimental_epb_supported = CP.carFingerprint == CAR.SUBARU_ASCENT_2023
     self.experimental_epb_armed = False
@@ -152,17 +154,35 @@ class CarController(CarControllerBase):
         # and if the driver flips from opposing to helping mid-override it clears immediately rather
         # than waiting for torque to fall below _LOW. Direction-agnostic torque-magnitude exit still
         # applies too, so a driver who just relaxes (regardless of direction) always regains control.
+        #
+        # How control comes back is set by CC_SP.subaruOverrideTorqueBlend (see override_release.py):
+        # ease-back keeps this latch and ramps authority back in over ~1 s once it clears; torque blend
+        # replaces the latch with authority that fades as driver torque rises, and only drops the request
+        # once the driver has fully taken over (command already at the measured wheel, so no jerk).
         abs_driver_torque = abs(CS.out.steeringTorque)
         requested_motion = actuators.steeringAngleDeg - CS.out.steeringAngleDeg
         opposing = (not CC_SP.subaruDirectionalSteerOverride or abs(requested_motion) <= STEER_OVERRIDE_ANGLE_SIGN_FLOOR
                     or CS.out.steeringTorque * requested_motion < 0)
-        if abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH and opposing:
-          self.driver_override = True
-        elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
-          self.driver_override = False
+        if CC_SP.subaruOverrideTorqueBlend:
+          authority = self.override_release.update(CC.latActive, False, CS.out.steeringTorque, opposing, True)
+          if authority <= 0.:
+            self.driver_override = True
+          elif authority >= TORQUE_BLEND_RESUME_AUTHORITY:
+            self.driver_override = False
+        else:
+          if abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH and opposing:
+            self.driver_override = True
+          elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
+            self.driver_override = False
+          authority = self.override_release.update(CC.latActive, self.driver_override, CS.out.steeringTorque, opposing, False)
         lat_active = CC.latActive and not self.driver_override
 
-        apply_steer = apply_std_steer_angle_limits(actuators.steeringAngleDeg, self.apply_steer_last, CS.out.vEgoRaw,
+        # target between the measured wheel and the model angle; the usual rate limits below still apply
+        target_angle = actuators.steeringAngleDeg
+        if lat_active and authority < 1.:
+          target_angle = blend_target(actuators.steeringAngleDeg, CS.out.steeringAngleDeg, authority)
+
+        apply_steer = apply_std_steer_angle_limits(target_angle, self.apply_steer_last, CS.out.vEgoRaw,
                                                    CS.out.steeringAngleDeg, lat_active, CarControllerParams.ANGLE_LIMITS)
         apply_steer_req = lat_active
 
@@ -180,7 +200,7 @@ class CarController(CarControllerBase):
         # or exiting) wheel, which jerks the steering. Releasing only when the turn is genuinely
         # ending lets the command track the wheel back down smoothly. The yield resets on driver
         # override clearing too (lat_active, not CC.latActive) so the system resumes tracking as soon
-        # as the driver lets go - the resulting snap-back is intentional, confirming LKAS strength.
+        # as the driver lets go; override_release eases that resume in rather than snapping back.
         if not lat_active:
           self.lkas_angle_yield = False
         elif not self.lkas_angle_yield:
