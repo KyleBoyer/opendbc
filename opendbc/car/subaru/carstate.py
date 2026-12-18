@@ -3,7 +3,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
@@ -45,11 +45,6 @@ class CarState(CarStateBase, MadsCarState):
     cp_es_distance = cp_alt if self.CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID) else cp_cam
     if not (self.CP.flags & SubaruFlags.HYBRID):
       eyesight_fault = bool(cp_es_distance.vl["ES_Distance"]["Cruise_Fault"])
-      if self.CP.carFingerprint == CAR.SUBARU_ASCENT_2023:
-        # 0x32B bit 35 rises for both a manual EPB application and the stock AVH-to-EPB handoff.
-        # Keep this actual brake state separate from the outgoing 0x221.Cruise_EPB request bit.
-        ret.parkingBrake = bool(cp.vl["Brake_Status_2"]["Parking_Brake"])
-        ret_sp.subaruParkingBrakeReported = ret.parkingBrake
 
       # if openpilot is controlling long, an eyesight fault is a non-critical fault. otherwise it's an ACC fault
       if self.CP.openpilotLongitudinalControl:
