@@ -203,6 +203,15 @@ class TestSubaruGen2AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
         self.safety.set_controls_allowed(False)
         self.assertEqual(abs(angle) <= self.STEER_ANGLE_MAX, self._tx(self._angle_cmd_msg(angle, False)))
 
+  def test_active_angle_rejection_resets_reference(self):
+    for sign in (-1, 1):
+      self._reset_speed_measurement(30.)
+      self._reset_angle_measurement(sign * 180.)
+      self._set_prev_desired_angle(sign * 199.99)
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self._angle_cmd_msg(sign * 200., True)))
+      self.assertTrue(self._tx(self._angle_cmd_msg(sign * 180., True)))
+
   def test_active_angle_boundary(self):
     # active requests >= 200 deg fault the EPS and are blocked at every speed; just under is allowed,
     # and inactive heartbeats must continue following the measured angle beyond 200 deg.
