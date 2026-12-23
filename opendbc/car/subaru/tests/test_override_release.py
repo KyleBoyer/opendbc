@@ -1,4 +1,4 @@
-import pytest
+import unittest
 
 from opendbc.car.subaru.override_release import (EASE_BACK_TIME, STEER_FRAME_DT, TORQUE_BLEND_FULL,
                                                  TORQUE_BLEND_START, OverrideRelease, blend_target, smoothstep)
@@ -12,7 +12,7 @@ def run(r, n, **kwargs):
   return [r.update(**args) for _ in range(n)]
 
 
-class TestBlendTarget:
+class TestBlendTarget(unittest.TestCase):
   def test_endpoints(self):
     assert blend_target(30., 10., 0.) == 10.
     assert blend_target(30., 10., 1.) == 30.
@@ -29,7 +29,7 @@ class TestBlendTarget:
     assert all(b >= a for a, b in zip(ys, ys[1:], strict=False))
 
 
-class TestEaseBack:
+class TestEaseBack(unittest.TestCase):
   def test_full_authority_without_override(self):
     r = OverrideRelease()
     assert run(r, 5) == [1.] * 5
@@ -43,10 +43,10 @@ class TestEaseBack:
     run(r, 10, overridden=True)
     ramp = run(r, EASE_FRAMES + 5)
     assert all(b >= a for a, b in zip(ramp, ramp[1:], strict=False))
-    assert ramp[0] == pytest.approx(1. / EASE_FRAMES)
-    assert ramp[EASE_FRAMES // 2 - 1] == pytest.approx(0.5)
+    self.assertAlmostEqual(ramp[0], 1. / EASE_FRAMES)
+    self.assertAlmostEqual(ramp[EASE_FRAMES // 2 - 1], 0.5)
     assert ramp[EASE_FRAMES - 2] < 1.
-    assert ramp[EASE_FRAMES - 1] == pytest.approx(1.)
+    self.assertAlmostEqual(ramp[EASE_FRAMES - 1], 1.)
 
   def test_regrab_during_ease_drops_again(self):
     r = OverrideRelease()
@@ -58,10 +58,10 @@ class TestEaseBack:
     r = OverrideRelease()
     run(r, 3, overridden=True)
     assert run(r, 5, lat_active=False) == [0.] * 5
-    assert run(r, 1) == [pytest.approx(1. / EASE_FRAMES)]
+    self.assertAlmostEqual(run(r, 1)[0], 1. / EASE_FRAMES)
 
 
-class TestTorqueBlend:
+class TestTorqueBlend(unittest.TestCase):
   def test_light_hands_keep_full_authority(self):
     r = OverrideRelease()
     out = run(r, 200, driver_torque=TORQUE_BLEND_START - 5., torque_blend=True)
@@ -72,9 +72,9 @@ class TestTorqueBlend:
     for torque in (TORQUE_BLEND_START, 70., 80., 90., TORQUE_BLEND_FULL):
       r = OverrideRelease()
       levels.append(run(r, 100, driver_torque=-torque, torque_blend=True)[-1])
-    assert levels[0] == pytest.approx(1., abs=1e-3)
+    self.assertAlmostEqual(levels[0], 1., delta=1e-3)
     assert all(b < a for a, b in zip(levels, levels[1:], strict=False))
-    assert levels[-1] == pytest.approx(0., abs=0.02)
+    self.assertAlmostEqual(levels[-1], 0., delta=0.02)
 
   def test_no_hard_edge_on_torque_step(self):
     # a sudden torque step changes authority gradually through the filter, never in one frame
@@ -83,7 +83,7 @@ class TestTorqueBlend:
     out = run(r, 30, driver_torque=90., torque_blend=True)
     steps = [a - b for a, b in zip([1.] + out, out, strict=False)]
     assert max(steps) < 0.5
-    assert out[-1] == pytest.approx(0.25, abs=0.02)
+    self.assertAlmostEqual(out[-1], 0.25, delta=0.02)
 
   def test_moderate_single_frame_spike_is_filtered(self):
     r = OverrideRelease()

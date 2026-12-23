@@ -1,4 +1,5 @@
-import pytest
+import unittest
+from opendbc.testing import parameterized
 
 from opendbc.can import CANDefine
 from opendbc.car import Bus, structs
@@ -6,12 +7,12 @@ from opendbc.car.subaru.carstate import CarState
 from opendbc.car.subaru.values import CAR, DBC
 
 
-class TestSubaruGearParsing:
-  @pytest.mark.parametrize("ratio", ("1", "2", "3", "4", "5", "6", "7", "8"))
+class TestSubaruGearParsing(unittest.TestCase):
+  @parameterized("ratio", ("1", "2", "3", "4", "5", "6", "7", "8"))
   def test_manual_ratio_is_manumatic(self, ratio):
     assert CarState.parse_gear_shifter(ratio) == structs.CarState.GearShifter.manumatic
 
-  @pytest.mark.parametrize(("raw_gear", "ratio"), (
+  @parameterized(("raw_gear", "ratio"), (
     (137, "1"), (145, "2"), (153, "3"), (161, "4"),
     (169, "5"), (177, "6"), (185, "7"), (193, "8"),
   ))
@@ -21,7 +22,7 @@ class TestSubaruGearParsing:
     assert gear == ratio
     assert CarState.parse_gear_shifter(gear) == structs.CarState.GearShifter.manumatic
 
-  @pytest.mark.parametrize(("gear", "expected"), (
+  @parameterized(("gear", "expected"), (
     ("D", structs.CarState.GearShifter.drive),
     ("N", structs.CarState.GearShifter.neutral),
     ("R", structs.CarState.GearShifter.reverse),

@@ -1,4 +1,5 @@
-import pytest
+import unittest
+from opendbc.testing import parameterized
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, structs
@@ -14,7 +15,7 @@ from opendbc.car.subaru.values import CAR, CanBus, CarControllerParams, DBC, Sub
 EASE_FRAMES = round(EASE_BACK_TIME / STEER_FRAME_DT)
 
 
-class TestSubaruFingerprint:
+class TestSubaruFingerprint(unittest.TestCase):
   def test_fw_version_format(self):
     for platform, fws_per_ecu in FW_VERSIONS.items():
       for (ecu, _, _), fws in fws_per_ecu.items():
@@ -23,7 +24,7 @@ class TestSubaruFingerprint:
           assert len(fw) == fw_size, f"{platform} {ecu}: {len(fw)} {fw_size}"
 
 
-class TestSubaruAngleLimits:
+class TestSubaruAngleLimits(unittest.TestCase):
   def test_full_low_speed_angle_range(self):
     limits = CarControllerParams.ANGLE_LIMITS
 
@@ -31,7 +32,7 @@ class TestSubaruAngleLimits:
     assert apply_std_steer_angle_limits(-600, -540, 0, 0, True, limits) == -545
 
 
-class TestSubaruAngleClamp:
+class TestSubaruAngleClamp(unittest.TestCase):
   """Drive the real controller and decode ES_LKAS_ANGLE to verify EPS fault avoidance: the active
   request is clamped just under the ~200 deg fault angle (request held, no chatter) at all speeds,
   and only once the measured wheel reaches the limit is the request dropped to track measured."""
@@ -39,7 +40,7 @@ class TestSubaruAngleClamp:
   LOW_SPEED = 2.0   # m/s
   HIGH_SPEED = 8.0  # m/s (well above the old 10 mph gate; the clamp is speed-independent)
 
-  def setup_method(self):
+  def setUp(self):
     self.CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
     self.CP_SP = structs.CarParamsSP()
     self._reset_controller()
@@ -87,7 +88,7 @@ class TestSubaruAngleClamp:
       output, request = self._update(desired=sign * 300., measured=sign * 150., v_ego=self.LOW_SPEED)
       assert request == 1
       assert not self.cc.lkas_angle_yield
-      assert output == pytest.approx(sign * LKAS_ANGLE_MAX_ACTIVE, abs=0.05)
+      self.assertAlmostEqual(output, sign * LKAS_ANGLE_MAX_ACTIVE, delta=0.05)
 
   def test_no_request_chatter_through_boundary(self):
     # the request stays set the whole way up to the limit (active command pinned at the clamp), then
@@ -108,6 +109,7 @@ class TestSubaruAngleClamp:
       prev_req = request
       measured = min(measured + 2., 210.)  # wheel climbs toward and past the limit
     assert toggles == 1
+    assert yielded_at is not None
     assert yielded_at >= LKAS_ANGLE_MAX_ACTIVE - 0.05
 
   def test_yield_when_measured_reaches_limit(self):
@@ -117,14 +119,14 @@ class TestSubaruAngleClamp:
       self.cc.apply_steer_last = measured
       output, request = self._update(desired=sign * 300., measured=measured, v_ego=self.LOW_SPEED)
       assert request == 0
-      assert output == pytest.approx(measured, abs=0.05)
+      self.assertAlmostEqual(output, measured, delta=0.05)
       assert self.cc.lkas_angle_yield
 
   def test_large_measured_angle_yields_immediately(self):
     # Engaging near physical steering lock must not first send an active, mismatched angle.
     output, request = self._update(desired=0., measured=250., v_ego=self.LOW_SPEED)
     assert request == 0
-    assert output == pytest.approx(250., abs=0.05)
+    self.assertAlmostEqual(output, 250., delta=0.05)
     assert self.cc.lkas_angle_yield
 
   def test_yield_hysteresis(self):
@@ -164,7 +166,7 @@ class TestSubaruAngleClamp:
     self.cc.apply_steer_last = LKAS_ANGLE_MAX_ACTIVE
     output, request = self._update(desired=300., measured=150., v_ego=self.HIGH_SPEED)
     assert request == 1
-    assert output == pytest.approx(LKAS_ANGLE_MAX_ACTIVE, abs=0.05)
+    self.assertAlmostEqual(output, LKAS_ANGLE_MAX_ACTIVE, delta=0.05)
 
   def test_inactive_resets_yield(self):
     self.cc.apply_steer_last = LKAS_ANGLE_MAX_ACTIVE
@@ -179,7 +181,7 @@ class TestSubaruAngleClamp:
     # when not active, send the measured angle without LKAS_Request, even at a large angle
     output, request = self._update(desired=0., measured=300., lat_active=False)
     assert request == 0
-    assert output == pytest.approx(300., abs=0.05)
+    self.assertAlmostEqual(output, 300., delta=0.05)
 
   def test_driver_override_drops_request(self):
     # high opposing driver torque drops the active request (anchored to measured) so the driver
@@ -188,7 +190,7 @@ class TestSubaruAngleClamp:
     output, request = self._update(desired=250., measured=150., driver_torque=-(STEER_OVERRIDE_TORQUE_HIGH + 20.))
     assert request == 0
     assert self.cc.driver_override
-    assert output == pytest.approx(150., abs=0.05)
+    self.assertAlmostEqual(output, 150., delta=0.05)
 
     # hysteresis: torque between the thresholds keeps the override engaged
     _, request = self._update(desired=250., measured=150.,
@@ -215,7 +217,7 @@ class TestSubaruAngleClamp:
                                    directional_override=False)
     assert request == 0
     assert self.cc.driver_override
-    assert output == pytest.approx(150., abs=0.05)
+    self.assertAlmostEqual(output, 150., delta=0.05)
 
   def test_directional_override_near_zero_angle_falls_back_to_magnitude(self):
     # commanded angle near straight-ahead: direction is unreliable, so any high torque overrides
@@ -279,7 +281,7 @@ class TestSubaruAngleClamp:
     for _ in range(EASE_FRAMES):
       output, request = self._update(desired=300., measured=184., driver_torque=0., v_ego=self.LOW_SPEED)
     assert request == 1
-    assert output == pytest.approx(LKAS_ANGLE_MAX_ACTIVE, abs=0.05)
+    self.assertAlmostEqual(output, LKAS_ANGLE_MAX_ACTIVE, delta=0.05)
 
   def _override_then_release(self, v_ego, desired, measured, frames):
     self.cc.apply_steer_last = measured
@@ -297,7 +299,7 @@ class TestSubaruAngleClamp:
     assert outputs[5] - 10. < 1.0
     # monotonic, and arrives at the model angle about a second later
     assert all(b >= a - 0.01 for a, b in zip(outputs, outputs[1:], strict=False))
-    assert outputs[-1] == pytest.approx(20., abs=0.05)
+    self.assertAlmostEqual(outputs[-1], 20., delta=0.05)
 
   def test_ease_back_frames_pass_panda(self):
     for v_ego in (2., 10., 25.):
@@ -322,35 +324,37 @@ class TestSubaruAngleClamp:
     assert frames[0][1] == 0  # hard override bypasses filtering
     assert frames[-1][1] == 0  # sustained hard push hands control over
     assert self.cc.driver_override
-    assert frames[-1][0] == pytest.approx(10., abs=0.05)
+    self.assertAlmostEqual(frames[-1][0], 10., delta=0.05)
 
     frames = [self._update(desired=20., measured=10., driver_torque=0., v_ego=25., torque_blend=True) for _ in range(EASE_FRAMES + 40)]
     outputs = [o for o, r in frames]
     first_active = next(i for i, (o, r) in enumerate(frames) if r == 1)
     assert outputs[first_active] - 10. < 0.25
     assert frames[-1][1] == 1
-    assert outputs[-1] == pytest.approx(20., abs=0.05)
+    self.assertAlmostEqual(outputs[-1], 20., delta=0.05)
 
-  @pytest.mark.parametrize("torque", [100., 101., 140., 150., 200.])
-  @pytest.mark.parametrize("sign", [-1, 1])
+  @parameterized("torque, sign", [(t, s) for t in (100., 101., 140., 150., 200.) for s in (-1, 1)])
   def test_torque_blend_hard_override_is_immediate(self, torque, sign):
     self.cc.apply_steer_last = sign * 20.
     output, request = self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * torque,
                                    v_ego=25., torque_blend=True)
-    assert not request and output == pytest.approx(sign * 10.)
+    assert not request
+    self.assertAlmostEqual(output, sign * 10.)
     assert not self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * 80., torque_blend=True)[1]
 
-  @pytest.mark.parametrize("blend", [False, True])
+  @parameterized("blend", [False, True])
   def test_return_to_center_without_hard_override(self, blend):
     self._update(desired=20., measured=20., lat_active=False, returning_to_center=True, torque_blend=blend)
     output, request = self._update(desired=29., measured=19., v_ego=10., torque_blend=blend)
-    assert request and output == pytest.approx(19., abs=0.05)
+    assert request
+    self.assertAlmostEqual(output, 19., delta=0.05)
     assert not panda_angle_check(output, 20., 10., True, 19.)
 
   def test_original_override_release(self):
     self._update(desired=20., measured=10., driver_torque=-150., ease_back=False)
     output, request = self._update(desired=20., measured=10., v_ego=25., ease_back=False)
-    assert request and output == pytest.approx(10.8)
+    assert request
+    self.assertAlmostEqual(output, 10.8)
 
   def test_torque_blend_ignores_helping_torque(self):
     output, request = self._update(desired=250., measured=150., driver_torque=STEER_OVERRIDE_TORQUE_HIGH + 100.,
@@ -380,7 +384,7 @@ def panda_angle_check(desired_deg, desired_last_deg, v_ego, active, measured_deg
   return desired > min(max(meas, -max_angle), max_angle) + 1 or desired < min(max(meas, -max_angle), max_angle) - 1
 
 
-class TestSubaruPandaRateSync:
+class TestSubaruPandaRateSync(unittest.TestCase):
   """Regression tests for the 2026-07-04 highway EPS fault: re-engaging from a last command that
   quantized to exactly 0 on CAN emitted a wind-up-rate first frame (0.8 deg) that panda's at-zero
   down-rate bound (0.4 deg) rejected; panda then re-anchored to measured while the controller kept
@@ -388,7 +392,7 @@ class TestSubaruPandaRateSync:
 
   HWY_SPEED = 26.8  # m/s, from the fault log
 
-  def setup_method(self):
+  def setUp(self):
     self.CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
     self.CP_SP = structs.CarParamsSP()
     self.cc = CarController(DBC[self.CP.carFingerprint], self.CP, self.CP_SP)
@@ -459,12 +463,12 @@ class TestSubaruPandaRateSync:
     # inactive bound (clamped measured +/- 1 unit) doesn't block it
     output, request = self._update(desired=0., measured=560., lat_active=False)
     assert request == 0
-    assert output == pytest.approx(CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX, abs=0.05)
+    self.assertAlmostEqual(output, CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX, delta=0.05)
     assert not panda_angle_check(output, 560., self.HWY_SPEED, False, 560.)
 
 
-class TestSubaruParams:
-  @pytest.mark.parametrize("candidate", [CAR.SUBARU_ASCENT_2023, CAR.SUBARU_OUTBACK_2023, CAR.SUBARU_FORESTER_2022])
+class TestSubaruParams(unittest.TestCase):
+  @parameterized("candidate", [CAR.SUBARU_ASCENT_2023, CAR.SUBARU_OUTBACK_2023, CAR.SUBARU_FORESTER_2022])
   def test_angle_lateral_support(self, candidate):
     cp = CarInterface.get_non_essential_params(candidate)
     CarInterface.get_non_essential_params_sp(cp, candidate)
@@ -480,11 +484,11 @@ class TestSubaruParams:
       assert not cp.autoResumeSng
 
   def test_ascent_steer_actuator_delays(self):
-    assert CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT).steerActuatorDelay == pytest.approx(0.3)
-    assert CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023).steerActuatorDelay == pytest.approx(0.1)
+    self.assertAlmostEqual(CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT).steerActuatorDelay, 0.3)
+    self.assertAlmostEqual(CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023).steerActuatorDelay, 0.1)
 
 
-class TestSubaruEyesightSoftDisableSignal:
+class TestSubaruEyesightSoftDisableSignal(unittest.TestCase):
   @staticmethod
   def _send_dash_status(soft_disable):
     CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
@@ -510,12 +514,13 @@ class TestSubaruEyesightSoftDisableSignal:
     assert CI.CS.out.cruiseState.available
 
 
-def test_ascent_parking_brake_readback():
-  CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
-  CI = CarInterface(CP, structs.CarParamsSP())
-  CI.update([])  # Register the CAN signals read by CarState
-  packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
-  for counter, engaged in enumerate((True, False), start=1):
-    msg = packer.make_can_msg("Brake_Status_2", CanBus.main, {"Parking_Brake": engaged, "COUNTER": counter})
-    CI.update([(counter * 100_000_000, [CanData(*msg)])])
-    assert CI.CS.out.parkingBrake == engaged
+class TestAscentParkingBrake(unittest.TestCase):
+  def test_ascent_parking_brake_readback(self):
+    CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    CI.update([])  # Register the CAN signals read by CarState
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    for counter, engaged in enumerate((True, False), start=1):
+      msg = packer.make_can_msg("Brake_Status_2", CanBus.main, {"Parking_Brake": engaged, "COUNTER": counter})
+      CI.update([(counter * 100_000_000, [CanData(*msg)])])
+      assert CI.CS.out.parkingBrake == engaged

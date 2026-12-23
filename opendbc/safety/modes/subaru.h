@@ -117,7 +117,9 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     if (msg_matches(msg, MSG_SUBARU_ES_Brake, SUBARU_ALT_BUS)) {
       pcm_cruise_check(GET_BIT(msg, 39U));
     }
-  } else if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
+  }
+
+  if (!safety_setup.subaru_lkas_angle && msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
     safety.acc_main_on = GET_BIT(msg, 40U);
@@ -132,7 +134,8 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
     safety.vehicle_moving = (fr | rr | rl | fl) != 0U;
     if (safety_setup.subaru_lkas_angle) {
-      UPDATE_VEHICLE_SPEED((float)(fr + rr + rl + fl) / 4.0f * 0.057f * KPH_TO_MS);
+      const uint32_t speed_sum = fr + rr + rl + fl;
+      UPDATE_VEHICLE_SPEED((float)speed_sum / 4.0f * 0.057f * KPH_TO_MS);
     }
   }
 
