@@ -36,6 +36,9 @@ class CarInterface(CarInterfaceBase):
       if ret.flags & SubaruFlags.GLOBAL_GEN2:
         ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.GEN2.value
 
+      if candidate == CAR.SUBARU_ASCENT_2023:
+        ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LKAS_ANGLE.value
+
     ret.steerLimitTimer = 0.4
     ret.steerActuatorDelay = 0.1
 
@@ -45,8 +48,11 @@ class CarInterface(CarInterfaceBase):
     if ret.flags & SubaruFlags.LKAS_ANGLE:
       ret.steerControlType = structs.CarParams.SteerControlType.angle
 
-    elif candidate == CAR.SUBARU_ASCENT:
-      ret.steerActuatorDelay = 0.3  # end-to-end angle controller
+    if candidate in (CAR.SUBARU_ASCENT, CAR.SUBARU_ASCENT_2023):
+      if candidate == CAR.SUBARU_ASCENT_2023:
+        ret.dashcamOnly = False
+      else:
+        ret.steerActuatorDelay = 0.3  # end-to-end angle controller
       ret.lateralTuning.init('pid')
       ret.lateralTuning.pid.kf = 0.00003
       ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0., 20.], [0., 20.]]
@@ -86,7 +92,7 @@ class CarInterface(CarInterfaceBase):
 
     elif candidate == CAR.SUBARU_OUTBACK_PREGLOBAL:
       pass
-    else:
+    elif not ret.flags & SubaruFlags.LKAS_ANGLE:
       raise ValueError(f"unknown car: {candidate}")
 
     # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for now
@@ -105,7 +111,8 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
-    stock_cp.dashcamOnly = bool(stock_cp.flags & (SubaruFlags.LKAS_ANGLE | SubaruFlags.HYBRID))
+    if not stock_cp.flags & SubaruFlags.LKAS_ANGLE:
+      stock_cp.dashcamOnly = bool(stock_cp.flags & SubaruFlags.HYBRID)
 
     if not stock_cp.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
       stock_cp.autoResumeSng = True
