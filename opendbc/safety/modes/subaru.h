@@ -182,8 +182,12 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     const int desired_angle = -to_signed(GET_BYTES_LE(msg, 5, 3) & 0x1FFFFU, 17);
     const bool request = GET_BIT(msg, 12U);
     // The EPS faults on active requests at 200 degrees. Inactive frames must track the wheel at full lock.
-    violation = steer_angle_cmd_checks(desired_angle, request, limits);
-    violation |= request && ((desired_angle >= 20000) || (desired_angle <= -20000));
+    if (request && ((desired_angle >= 20000) || (desired_angle <= -20000))) {
+      // Reset the rate reference to measured angle just like any other invalid command.
+      violation = steer_angle_cmd_common_checks(true, desired_angle, request, limits.max_angle);
+    } else {
+      violation = steer_angle_cmd_checks(desired_angle, request, limits);
+    }
   }
 
   // check es_distance cruise_throttle limits
