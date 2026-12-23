@@ -139,6 +139,10 @@ class LeadData:
 
 @auto_dataclass
 class CarControlSP:
+  subaruDirectionalSteerOverride: bool = auto_field()
+  subaruOverrideTorqueBlend: bool = auto_field()
+  subaruOverrideEaseBack: bool = auto_field()
+  subaruReturnToCenterActive: bool = auto_field()
   mads: 'ModularAssistiveDrivingSystem' = field(default_factory=lambda: ModularAssistiveDrivingSystem())
   params: list['CarControlSP.Param'] = auto_field()
   leadOne: 'LeadData' = field(default_factory=lambda: LeadData())
@@ -165,4 +169,5 @@ class CarControlSP:
 
 @auto_dataclass
 class CarStateSP:
+  subaruEyesightSoftDisable: bool = auto_field()
   speedLimit: float = auto_field()
