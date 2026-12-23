@@ -122,6 +122,9 @@ class CarControlSP:
   leadOne: 'LeadData' = field(default_factory=lambda: LeadData())
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   subaruDirectionalSteerOverride: bool = auto_field()
+  subaruOverrideTorqueBlend: bool = auto_field()
+  subaruOverrideEaseBack: bool = auto_field()
+  subaruReturnToCenterActive: bool = auto_field()
 
   @auto_dataclass
   class Param:

@@ -7,8 +7,11 @@ from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.subaru.carcontroller import (CarController, LKAS_ANGLE_MAX_ACTIVE, LKAS_ANGLE_YIELD_RELEASE,
                                               STEER_OVERRIDE_TORQUE_HIGH, STEER_OVERRIDE_TORQUE_LOW)
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
+from opendbc.car.subaru.override_release import EASE_BACK_TIME, STEER_FRAME_DT
 from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.values import CAR, CanBus, CarControllerParams, DBC
+
+EASE_FRAMES = round(EASE_BACK_TIME / STEER_FRAME_DT)
 
 
 class TestSubaruFingerprint:
@@ -46,7 +49,8 @@ class TestSubaruAngleClamp:
     # decode the angle command the controller transmits
     self.parser = CANParser(DBC[self.CP.carFingerprint][Bus.pt], [("ES_LKAS_ANGLE", 0)], CanBus.main)
 
-  def _update(self, desired=150., measured=150., lat_active=True, v_ego=2.0, driver_torque=0., directional_override=True):
+  def _update(self, desired=150., measured=150., lat_active=True, v_ego=2.0, driver_torque=0., directional_override=True,
+              torque_blend=False, ease_back=True, returning_to_center=False):
     """Run one steering frame and return the decoded (LKAS_Output, LKAS_Request)."""
     CC = structs.CarControl()
     CC.enabled = lat_active
@@ -56,6 +60,9 @@ class TestSubaruAngleClamp:
 
     CC_SP = structs.CarControlSP()
     CC_SP.subaruDirectionalSteerOverride = directional_override
+    CC_SP.subaruOverrideTorqueBlend = torque_blend
+    CC_SP.subaruOverrideEaseBack = ease_back and not torque_blend
+    CC_SP.subaruReturnToCenterActive = returning_to_center
 
     CS = structs.CarState()
     CS.steeringAngleDeg = measured
@@ -264,11 +271,92 @@ class TestSubaruAngleClamp:
     self._update(desired=300., measured=184., driver_torque=-(STEER_OVERRIDE_TORQUE_HIGH + 50.), v_ego=self.LOW_SPEED)
     assert not self.cc.lkas_angle_yield
 
-    # once the driver releases, active control resumes immediately (snap-back toward the clamped
-    # desired angle) rather than continuing to track the measured wheel
+    # once the driver releases, active control resumes at once (request set) rather than continuing to
+    # track the measured wheel, but eases toward the clamped desired angle instead of snapping back
     output, request = self._update(desired=300., measured=184., driver_torque=0., v_ego=self.LOW_SPEED)
     assert request == 1
-    assert output > 184.
+    assert output >= 184.
+    for _ in range(EASE_FRAMES):
+      output, request = self._update(desired=300., measured=184., driver_torque=0., v_ego=self.LOW_SPEED)
+    assert request == 1
+    assert output == pytest.approx(LKAS_ANGLE_MAX_ACTIVE, abs=0.05)
+
+  def _override_then_release(self, v_ego, desired, measured, frames):
+    self.cc.apply_steer_last = measured
+    self._update(desired=desired, measured=measured, driver_torque=-(STEER_OVERRIDE_TORQUE_HIGH + 50.), v_ego=v_ego)
+    assert self.cc.driver_override
+    return [self._update(desired=desired, measured=measured, driver_torque=0., v_ego=v_ego) for _ in range(frames)]
+
+  def test_ease_back_after_override_is_gradual(self):
+    # highway speed, model wants 10 deg more than where the driver let go
+    frames = self._override_then_release(25., desired=20., measured=10., frames=EASE_FRAMES + 10)
+    outputs = [o for o, r in frames]
+    assert all(r == 1 for o, r in frames)
+    # the first tenth of a second moves far less than the 0.8 deg/frame rate limit allows (old snap-back
+    # covered ~4.8 deg by now)
+    assert outputs[5] - 10. < 1.0
+    # monotonic, and arrives at the model angle about a second later
+    assert all(b >= a - 0.01 for a, b in zip(outputs, outputs[1:], strict=False))
+    assert outputs[-1] == pytest.approx(20., abs=0.05)
+
+  def test_ease_back_frames_pass_panda(self):
+    for v_ego in (2., 10., 25.):
+      frames = self._override_then_release(v_ego, desired=60., measured=10., frames=EASE_FRAMES)
+      panda_last = 10.
+      for output, request in frames:
+        assert not panda_angle_check(output, panda_last, v_ego, bool(request), 10.)
+        panda_last = output
+
+  def test_torque_blend_moderate_torque_keeps_request_and_softens(self):
+    # torque between the blend thresholds: request stays set, command sits between wheel and model
+    self.cc.apply_steer_last = 10.
+    for _ in range(100):
+      output, request = self._update(desired=20., measured=10., driver_torque=-80., v_ego=25., torque_blend=True)
+    assert request == 1
+    assert not self.cc.driver_override
+    assert 10. < output < 20.
+
+  def test_torque_blend_hands_over_and_back(self):
+    self.cc.apply_steer_last = 10.
+    frames = [self._update(desired=20., measured=10., driver_torque=-200., v_ego=25., torque_blend=True) for _ in range(60)]
+    assert frames[0][1] == 0  # hard override bypasses filtering
+    assert frames[-1][1] == 0  # sustained hard push hands control over
+    assert self.cc.driver_override
+    assert frames[-1][0] == pytest.approx(10., abs=0.05)
+
+    frames = [self._update(desired=20., measured=10., driver_torque=0., v_ego=25., torque_blend=True) for _ in range(EASE_FRAMES + 40)]
+    outputs = [o for o, r in frames]
+    first_active = next(i for i, (o, r) in enumerate(frames) if r == 1)
+    assert outputs[first_active] - 10. < 0.25
+    assert frames[-1][1] == 1
+    assert outputs[-1] == pytest.approx(20., abs=0.05)
+
+  @pytest.mark.parametrize("torque", [100., 101., 140., 150., 200.])
+  @pytest.mark.parametrize("sign", [-1, 1])
+  def test_torque_blend_hard_override_is_immediate(self, torque, sign):
+    self.cc.apply_steer_last = sign * 20.
+    output, request = self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * torque,
+                                   v_ego=25., torque_blend=True)
+    assert not request and output == pytest.approx(sign * 10.)
+    assert not self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * 80., torque_blend=True)[1]
+
+  @pytest.mark.parametrize("blend", [False, True])
+  def test_return_to_center_without_hard_override(self, blend):
+    self._update(desired=20., measured=20., lat_active=False, returning_to_center=True, torque_blend=blend)
+    output, request = self._update(desired=29., measured=19., v_ego=10., torque_blend=blend)
+    assert request and output == pytest.approx(19., abs=0.05)
+    assert not panda_angle_check(output, 20., 10., True, 19.)
+
+  def test_original_override_release(self):
+    self._update(desired=20., measured=10., driver_torque=-150., ease_back=False)
+    output, request = self._update(desired=20., measured=10., v_ego=25., ease_back=False)
+    assert request and output == pytest.approx(10.8)
+
+  def test_torque_blend_ignores_helping_torque(self):
+    output, request = self._update(desired=250., measured=150., driver_torque=STEER_OVERRIDE_TORQUE_HIGH + 100.,
+                                   torque_blend=True)
+    assert request == 1
+    assert not self.cc.driver_override
 
 
 def panda_angle_check(desired_deg, desired_last_deg, v_ego, active, measured_deg):

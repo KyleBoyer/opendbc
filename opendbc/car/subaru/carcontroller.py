@@ -4,6 +4,7 @@ from opendbc.car import Bus, make_tester_present_msg
 from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
+from opendbc.car.subaru.override_release import TORQUE_BLEND_FULL, TORQUE_BLEND_START, OverrideRelease, blend_target
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
@@ -27,8 +28,8 @@ LKAS_ANGLE_YIELD_RELEASE = 185.0  # deg; measured must fall below this to resume
 # so they can steer freely - e.g. ease out of a turn the model still wants to hold. Hysteresis (release
 # below _LOW) prevents request chatter. Normal angle-LKAS steering keeps driver torque under ~80 (the
 # steeringPressed threshold), so STEER_OVERRIDE_TORQUE_HIGH is clearly a deliberate driver input.
-STEER_OVERRIDE_TORQUE_HIGH = 100  # enter override
-STEER_OVERRIDE_TORQUE_LOW = 60    # exit override
+STEER_OVERRIDE_TORQUE_HIGH = TORQUE_BLEND_FULL  # enter override
+STEER_OVERRIDE_TORQUE_LOW = TORQUE_BLEND_START    # exit override
 
 # When directional override is enabled (CC_SP.subaruDirectionalSteerOverride), only treat torque that
 # opposes the requested motion (desired - measured, i.e. which way we're actually trying to move the
@@ -83,6 +84,7 @@ class CarController(CarControllerBase):
 
     self.lkas_angle_yield = False
     self.driver_override = False
+    self.override_release = OverrideRelease()
 
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
@@ -110,13 +112,26 @@ class CarController(CarControllerBase):
         requested_motion = actuators.steeringAngleDeg - CS.out.steeringAngleDeg
         opposing = (not CC_SP.subaruDirectionalSteerOverride or abs(requested_motion) <= STEER_OVERRIDE_ANGLE_SIGN_FLOOR
                     or CS.out.steeringTorque * requested_motion < 0)
-        if abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH and opposing:
+        # Filter only the partial blend. A deliberate override always releases on the raw sample.
+        blend = CC_SP.subaruOverrideTorqueBlend
+        strong_input = abs_driver_torque >= STEER_OVERRIDE_TORQUE_HIGH if blend else abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH
+        if strong_input and opposing:
           self.driver_override = True
         elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
           self.driver_override = False
+
+        authority = 1.
+        if CC_SP.subaruOverrideEaseBack or blend:
+          authority = self.override_release.update(CC.latActive, self.driver_override, CS.out.steeringTorque, opposing,
+                                                   blend, CC_SP.subaruReturnToCenterActive)
         lat_active = CC.latActive and not self.driver_override
 
-        apply_steer = apply_std_steer_angle_limits(actuators.steeringAngleDeg, self.apply_steer_last, CS.out.vEgoRaw,
+        # target between the measured wheel and the model angle; the usual rate limits below still apply
+        target_angle = actuators.steeringAngleDeg
+        if lat_active and authority < 1.:
+          target_angle = blend_target(actuators.steeringAngleDeg, CS.out.steeringAngleDeg, authority)
+
+        apply_steer = apply_std_steer_angle_limits(target_angle, self.apply_steer_last, CS.out.vEgoRaw,
                                                    CS.out.steeringAngleDeg, lat_active, CarControllerParams.ANGLE_LIMITS)
         apply_steer_req = lat_active
 
@@ -134,7 +149,7 @@ class CarController(CarControllerBase):
         # or exiting) wheel, which jerks the steering. Releasing only when the turn is genuinely
         # ending lets the command track the wheel back down smoothly. The yield resets on driver
         # override clearing too (lat_active, not CC.latActive) so the system resumes tracking as soon
-        # as the driver lets go - the resulting snap-back is intentional, confirming LKAS strength.
+        # as the driver lets go, with optional easing.
         if not lat_active:
           self.lkas_angle_yield = False
         elif not self.lkas_angle_yield:
