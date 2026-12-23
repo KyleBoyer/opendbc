@@ -405,3 +405,14 @@ class TestSubaruEyesightSoftDisableSignal:
 
     assert not CS_SP.subaruEyesightSoftDisable
     assert CI.CS.out.cruiseState.available
+
+
+def test_ascent_parking_brake_readback():
+  CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
+  CI = CarInterface(CP, structs.CarParamsSP())
+  CI.update([])  # Register the CAN signals read by CarState
+  packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+  for counter, engaged in enumerate((True, False), start=1):
+    msg = packer.make_can_msg("Brake_Status_2", CanBus.main, {"Parking_Brake": engaged, "COUNTER": counter})
+    CI.update([(counter * 100_000_000, [CanData(*msg)])])
+    assert CI.CS.out.parkingBrake == engaged

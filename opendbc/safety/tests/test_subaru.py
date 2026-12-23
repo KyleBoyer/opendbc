@@ -358,6 +358,10 @@ class TestSubaruGen2AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
 
   FLAGS = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE
 
+  def test_reject_parking_brake_request(self):
+    values = {"Cruise_EPB": 1, "Cruise_Cancel": 0, "Cruise_Throttle": self.INACTIVE_GAS}
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("ES_Distance", self.ALT_MAIN_BUS, values)))
+
 
 class TestSubaruGen2LongitudinalSafety(TestSubaruLongitudinalSafetyBase, TestSubaruGen2TorqueSafetyBase):
   FLAGS = SubaruSafetyFlags.LONG | SubaruSafetyFlags.GEN2
