@@ -123,7 +123,8 @@ class CarControlSP:
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   subaruDirectionalSteerOverride: bool = auto_field()
   subaruOverrideTorqueBlend: bool = auto_field()
-  subaruExperimentalAutoParkingBrake: bool = auto_field()
+  subaruOverrideEaseBack: bool = auto_field()
+  subaruReturnToCenterActive: bool = auto_field()
 
   @auto_dataclass
   class Param:
@@ -145,6 +146,4 @@ class CarControlSP:
 
 @auto_dataclass
 class CarStateSP:
-  subaruParkingBrakeReported: bool = auto_field()
-  subaruExperimentalParkingBrakeRequesting: bool = auto_field()
   subaruEyesightSoftDisable: bool = auto_field()

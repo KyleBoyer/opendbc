@@ -9,9 +9,8 @@ from opendbc.car.subaru.carcontroller import (CarController, LKAS_ANGLE_MAX_ACTI
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
 from opendbc.car.subaru.override_release import EASE_BACK_TIME, STEER_FRAME_DT
 from opendbc.car.subaru.interface import CarInterface
-from opendbc.car.subaru.values import CAR, CanBus, CarControllerParams, DBC, SubaruSafetyFlags
+from opendbc.car.subaru.values import CAR, CanBus, CarControllerParams, DBC
 
-GearShifter = structs.CarState.GearShifter
 EASE_FRAMES = round(EASE_BACK_TIME / STEER_FRAME_DT)
 
 
@@ -51,7 +50,7 @@ class TestSubaruAngleClamp:
     self.parser = CANParser(DBC[self.CP.carFingerprint][Bus.pt], [("ES_LKAS_ANGLE", 0)], CanBus.main)
 
   def _update(self, desired=150., measured=150., lat_active=True, v_ego=2.0, driver_torque=0., directional_override=True,
-              torque_blend=False):
+              torque_blend=False, ease_back=True, returning_to_center=False):
     """Run one steering frame and return the decoded (LKAS_Output, LKAS_Request)."""
     CC = structs.CarControl()
     CC.enabled = lat_active
@@ -62,6 +61,8 @@ class TestSubaruAngleClamp:
     CC_SP = structs.CarControlSP()
     CC_SP.subaruDirectionalSteerOverride = directional_override
     CC_SP.subaruOverrideTorqueBlend = torque_blend
+    CC_SP.subaruOverrideEaseBack = ease_back and not torque_blend
+    CC_SP.subaruReturnToCenterActive = returning_to_center
 
     CS = structs.CarState()
     CS.steeringAngleDeg = measured
@@ -310,7 +311,7 @@ class TestSubaruAngleClamp:
     # torque between the blend thresholds: request stays set, command sits between wheel and model
     self.cc.apply_steer_last = 10.
     for _ in range(100):
-      output, request = self._update(desired=20., measured=10., driver_torque=-100., v_ego=25., torque_blend=True)
+      output, request = self._update(desired=20., measured=10., driver_torque=-80., v_ego=25., torque_blend=True)
     assert request == 1
     assert not self.cc.driver_override
     assert 10. < output < 20.
@@ -318,7 +319,7 @@ class TestSubaruAngleClamp:
   def test_torque_blend_hands_over_and_back(self):
     self.cc.apply_steer_last = 10.
     frames = [self._update(desired=20., measured=10., driver_torque=-200., v_ego=25., torque_blend=True) for _ in range(60)]
-    assert frames[0][1] == 1  # a sudden push doesn't drop the request on the first frame
+    assert frames[0][1] == 0  # hard override bypasses filtering
     assert frames[-1][1] == 0  # sustained hard push hands control over
     assert self.cc.driver_override
     assert frames[-1][0] == pytest.approx(10., abs=0.05)
@@ -329,6 +330,27 @@ class TestSubaruAngleClamp:
     assert outputs[first_active] - 10. < 0.25
     assert frames[-1][1] == 1
     assert outputs[-1] == pytest.approx(20., abs=0.05)
+
+  @pytest.mark.parametrize("torque", [100., 101., 140., 150., 200.])
+  @pytest.mark.parametrize("sign", [-1, 1])
+  def test_torque_blend_hard_override_is_immediate(self, torque, sign):
+    self.cc.apply_steer_last = sign * 20.
+    output, request = self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * torque,
+                                   v_ego=25., torque_blend=True)
+    assert not request and output == pytest.approx(sign * 10.)
+    assert not self._update(desired=sign * 20., measured=sign * 10., driver_torque=-sign * 80., torque_blend=True)[1]
+
+  @pytest.mark.parametrize("blend", [False, True])
+  def test_return_to_center_without_hard_override(self, blend):
+    self._update(desired=20., measured=20., lat_active=False, returning_to_center=True, torque_blend=blend)
+    output, request = self._update(desired=29., measured=19., v_ego=10., torque_blend=blend)
+    assert request and output == pytest.approx(19., abs=0.05)
+    assert not panda_angle_check(output, 20., 10., True, 19.)
+
+  def test_original_override_release(self):
+    self._update(desired=20., measured=10., driver_torque=-150., ease_back=False)
+    output, request = self._update(desired=20., measured=10., v_ego=25., ease_back=False)
+    assert request and output == pytest.approx(10.8)
 
   def test_torque_blend_ignores_helping_torque(self):
     output, request = self._update(desired=250., measured=150., driver_torque=STEER_OVERRIDE_TORQUE_HIGH + 100.,
@@ -441,118 +463,10 @@ class TestSubaruPandaRateSync:
     assert not panda_angle_check(output, 560., self.HWY_SPEED, False, 560.)
 
 
-class TestSubaruExperimentalAutoParkingBrake:
-  ES_DISTANCE_FIELDS = (
-    "CHECKSUM", "COUNTER", "Signal1", "Cruise_Fault", "Cruise_Throttle", "Signal2", "Car_Follow",
-    "Low_Speed_Follow", "Cruise_Soft_Disable", "Signal7", "Cruise_Brake_Active", "Distance_Swap",
-    "Cruise_EPB", "Signal4", "Close_Distance", "Signal5", "Cruise_Cancel", "Cruise_Set",
-    "Cruise_Resume", "Signal6",
-  )
-
-  def setup_method(self):
-    self.CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
-    self.CP_SP = structs.CarParamsSP()
-    self.cc = CarController(DBC[self.CP.carFingerprint], self.CP, self.CP_SP)
-    self.parser = CANParser(DBC[self.CP.carFingerprint][Bus.pt], [("ES_Distance", 0)], CanBus.alt)
-
-  def _update(self, gear, *, enabled=True, standstill=True, brake_pressed=True, stock_epb=False, frame=1):
-    CC = structs.CarControl()
-    CC_SP = structs.CarControlSP()
-    CC_SP.subaruExperimentalAutoParkingBrake = enabled
-
-    car_state = structs.CarState()
-    car_state.gearShifter = gear
-    car_state.standstill = standstill
-    car_state.brakePressed = brake_pressed
-    car_state.parkingBrake = stock_epb
-
-    class ControllerState:
-      pass
-
-    controller_state = ControllerState()
-    controller_state.out = car_state
-    controller_state.es_distance_msg = {field: 0 for field in self.ES_DISTANCE_FIELDS}
-    self.cc.frame = frame
-    _, can_sends = self.cc.update(CC.as_reader(), CC_SP, controller_state, 0)
-    distance_sends = [msg for msg in can_sends if msg[0] == 0x221]
-    if distance_sends:
-      self.parser.update([0, distance_sends])
-      return dict(self.parser.vl["ES_Distance"])
-    return None
-
-  def test_drive_to_park_sends_epb_only_request(self):
-    assert self._update(GearShifter.drive) is None
-    assert not self.cc.experimental_parking_brake_requesting
-    msg = self._update(GearShifter.park, frame=5)
-    assert msg is not None
-    assert self.cc.experimental_parking_brake_requesting
-    assert msg["Cruise_EPB"] == 1
-    assert msg["Cruise_Cancel"] == 0
-    assert msg["Cruise_Throttle"] == 1818
-
-  def test_request_indicator_clears_when_guard_changes(self):
-    assert self._update(GearShifter.drive) is None
-    assert self._update(GearShifter.park, frame=5) is not None
-    assert self.cc.experimental_parking_brake_requesting
-
-    assert self._update(GearShifter.park, brake_pressed=False, frame=6) is None
-    assert not self.cc.experimental_parking_brake_requesting
-
-  def test_neutral_between_motion_gear_and_park_preserves_trigger(self):
-    assert self._update(GearShifter.reverse) is None
-    assert self._update(GearShifter.neutral, frame=3) is None
-    assert self._update(GearShifter.park, frame=5)["Cruise_EPB"] == 1
-
-  def test_manual_drive_ratio_to_park_triggers(self):
-    assert self._update(GearShifter.manumatic) is None
-    assert self._update(GearShifter.park, frame=5)["Cruise_EPB"] == 1
-
-  @pytest.mark.parametrize("enabled,standstill,brake_pressed,stock_epb", [
-    (False, True, True, False),
-    (True, False, True, False),
-    (True, True, False, False),
-    (True, True, True, True),
-  ])
-  def test_guards_block_request(self, enabled, standstill, brake_pressed, stock_epb):
-    assert self._update(GearShifter.drive) is None
-    assert self._update(GearShifter.park, enabled=enabled, standstill=standstill,
-                        brake_pressed=brake_pressed, stock_epb=stock_epb, frame=5) is None
-
-  def test_starting_in_park_does_not_trigger(self):
-    assert self._update(GearShifter.park, frame=5) is None
-
-  def test_non_ascent_platform_is_blocked(self):
-    CP = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK_2023)
-    self.cc = CarController(DBC[CP.carFingerprint], CP, structs.CarParamsSP())
-    assert self._update(GearShifter.drive) is None
-    assert self._update(GearShifter.park, frame=5) is None
-
-
 class TestSubaruParams:
   def test_ascent_steer_actuator_delays(self):
     assert CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT).steerActuatorDelay == pytest.approx(0.3)
     assert CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023).steerActuatorDelay == pytest.approx(0.1)
-
-  def test_experimental_epb_safety_flag_is_ascent_2023_only(self):
-    ascent = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
-    outback = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK_2023)
-    assert ascent.safetyConfigs[0].safetyParam & SubaruSafetyFlags.EXPERIMENTAL_EPB
-    assert not outback.safetyConfigs[0].safetyParam & SubaruSafetyFlags.EXPERIMENTAL_EPB
-
-
-class TestSubaruParkingBrakeReportedSignal:
-  def test_brake_status_is_exposed_separately_from_request(self):
-    CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
-    CI = CarInterface(CP, structs.CarParamsSP())
-    CI.update([])  # CarState's first update lazily registers the DBC messages it reads.
-
-    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
-    address, dat, source = packer.make_can_msg("Brake_Status_2", CanBus.main, {"Parking_Brake": 1, "COUNTER": 1})
-    _, CS_SP = CI.update([(1_000_000_000, [CanData(address, dat, source)])])
-
-    assert CI.CS.out.parkingBrake
-    assert CS_SP.subaruParkingBrakeReported
-    assert not CS_SP.subaruExperimentalParkingBrakeRequesting
 
 
 class TestSubaruEyesightSoftDisableSignal:
@@ -579,3 +493,14 @@ class TestSubaruEyesightSoftDisableSignal:
 
     assert not CS_SP.subaruEyesightSoftDisable
     assert CI.CS.out.cruiseState.available
+
+
+def test_ascent_parking_brake_readback():
+  CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
+  CI = CarInterface(CP, structs.CarParamsSP())
+  CI.update([])  # Register the CAN signals read by CarState
+  packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+  for counter, engaged in enumerate((True, False), start=1):
+    msg = packer.make_can_msg("Brake_Status_2", CanBus.main, {"Parking_Brake": engaged, "COUNTER": counter})
+    CI.update([(counter * 100_000_000, [CanData(*msg)])])
+    assert CI.CS.out.parkingBrake == engaged

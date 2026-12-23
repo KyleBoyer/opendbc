@@ -1,10 +1,9 @@
 import pytest
 
-from opendbc.car.subaru.override_release import (AUTHORITY_RECOVER_TIME, EASE_BACK_TIME, STEER_FRAME_DT, TORQUE_BLEND_FULL,
+from opendbc.car.subaru.override_release import (EASE_BACK_TIME, STEER_FRAME_DT, TORQUE_BLEND_FULL,
                                                  TORQUE_BLEND_START, OverrideRelease, blend_target, smoothstep)
 
 EASE_FRAMES = round(EASE_BACK_TIME / STEER_FRAME_DT)
-RECOVER_FRAMES = round(AUTHORITY_RECOVER_TIME / STEER_FRAME_DT)
 
 
 def run(r, n, **kwargs):
@@ -55,11 +54,11 @@ class TestEaseBack:
     run(r, EASE_FRAMES // 2)
     assert run(r, 1, overridden=True) == [0.]
 
-  def test_not_lat_active_resets_to_full(self):
-    # engagement itself is unchanged by this feature
+  def test_inactive_preserves_pending_recovery(self):
     r = OverrideRelease()
     run(r, 3, overridden=True)
-    assert run(r, 1, lat_active=False, overridden=True) == [1.]
+    assert run(r, 5, lat_active=False) == [0.] * 5
+    assert run(r, 1) == [pytest.approx(1. / EASE_FRAMES)]
 
 
 class TestTorqueBlend:
@@ -70,7 +69,7 @@ class TestTorqueBlend:
 
   def test_authority_falls_smoothly_with_torque(self):
     levels = []
-    for torque in (TORQUE_BLEND_START, 80., 100., 120., TORQUE_BLEND_FULL):
+    for torque in (TORQUE_BLEND_START, 70., 80., 90., TORQUE_BLEND_FULL):
       r = OverrideRelease()
       levels.append(run(r, 100, driver_torque=-torque, torque_blend=True)[-1])
     assert levels[0] == pytest.approx(1., abs=1e-3)
@@ -81,16 +80,16 @@ class TestTorqueBlend:
     # a sudden torque step changes authority gradually through the filter, never in one frame
     r = OverrideRelease()
     run(r, 50, torque_blend=True)
-    out = run(r, 30, driver_torque=TORQUE_BLEND_FULL + 60., torque_blend=True)
+    out = run(r, 30, driver_torque=90., torque_blend=True)
     steps = [a - b for a, b in zip([1.] + out, out, strict=False)]
     assert max(steps) < 0.5
-    assert out[-1] == 0.
+    assert out[-1] == pytest.approx(0.25, abs=0.02)
 
-  def test_single_frame_spike_does_not_hand_over(self):
+  def test_moderate_single_frame_spike_is_filtered(self):
     r = OverrideRelease()
     run(r, 50, torque_blend=True)
-    out = run(r, 1, driver_torque=TORQUE_BLEND_FULL * 2, torque_blend=True)
-    assert out[-1] > 0.
+    out = run(r, 1, driver_torque=90., torque_blend=True)
+    assert out[-1] == 1.
 
   def test_helping_torque_keeps_authority(self):
     # directional override: torque in the same direction as the requested motion isn't an override
@@ -100,8 +99,8 @@ class TestTorqueBlend:
 
   def test_recovers_gradually_after_release(self):
     r = OverrideRelease()
-    run(r, 100, driver_torque=TORQUE_BLEND_FULL + 50., torque_blend=True)
-    out = run(r, RECOVER_FRAMES + 40, torque_blend=True)
+    run(r, 100, overridden=True, torque_blend=True)
+    out = run(r, EASE_FRAMES + 40, torque_blend=True)
     assert all(b >= a for a, b in zip(out, out[1:], strict=False))
-    assert out[RECOVER_FRAMES // 2] < 1.
+    assert out[EASE_FRAMES // 2] < 1.
     assert out[-1] == 1.

@@ -1,13 +1,11 @@
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, make_tester_present_msg, structs
+from opendbc.car import Bus, make_tester_present_msg
 from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
-from opendbc.car.subaru.override_release import TORQUE_BLEND_RESUME_AUTHORITY, OverrideRelease, blend_target
-from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
-
-GearShifter = structs.CarState.GearShifter
+from opendbc.car.subaru.override_release import TORQUE_BLEND_FULL, TORQUE_BLEND_START, OverrideRelease, blend_target
+from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
 # involves the total steering angle change rather than rate, but these limits work well for now
@@ -30,8 +28,8 @@ LKAS_ANGLE_YIELD_RELEASE = 185.0  # deg; measured must fall below this to resume
 # so they can steer freely - e.g. ease out of a turn the model still wants to hold. Hysteresis (release
 # below _LOW) prevents request chatter. Normal angle-LKAS steering keeps driver torque under ~80 (the
 # steeringPressed threshold), so STEER_OVERRIDE_TORQUE_HIGH is clearly a deliberate driver input.
-STEER_OVERRIDE_TORQUE_HIGH = 100  # enter override
-STEER_OVERRIDE_TORQUE_LOW = 60    # exit override
+STEER_OVERRIDE_TORQUE_HIGH = TORQUE_BLEND_FULL  # enter override
+STEER_OVERRIDE_TORQUE_LOW = TORQUE_BLEND_START    # exit override
 
 # When directional override is enabled (CC_SP.subaruDirectionalSteerOverride), only treat torque that
 # opposes the requested motion (desired - measured, i.e. which way we're actually trying to move the
@@ -47,11 +45,6 @@ STEER_OVERRIDE_ANGLE_SIGN_FLOOR = 5.0  # deg
 # controller must reason in the same quantized space (a float command of 0.004 deg becomes 0 on the
 # wire, and panda's reference is that 0, not our float state).
 LKAS_ANGLE_CAN_QUANT = 0.01  # deg per CAN unit
-
-# Unverified 0x221.Cruise_EPB experiment. Match the stock ES_Distance rate for one second; the
-# command stops immediately if Park, standstill, brake-pedal, or the UI opt-in stops being true.
-EXPERIMENTAL_EPB_STEP = 5
-EXPERIMENTAL_EPB_COMMAND_FRAMES = 20
 
 
 def _panda_angle_rate_clamp(apply_angle: float, apply_angle_last: float, v_ego: float) -> float:
@@ -93,52 +86,13 @@ class CarController(CarControllerBase):
     self.driver_override = False
     self.override_release = OverrideRelease()
 
-    self.experimental_epb_supported = CP.carFingerprint == CAR.SUBARU_ASCENT_2023
-    self.experimental_epb_armed = False
-    self.experimental_epb_command_frames_left = 0
-
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
-
-  def _update_experimental_epb(self, enabled, CS):
-    if not self.experimental_epb_supported:
-      self.experimental_epb_armed = False
-      self.experimental_epb_command_frames_left = 0
-      self.experimental_parking_brake_requesting = False
-      return False
-
-    gear = CS.out.gearShifter
-
-    # Arm only after seeing a motion gear. Preserve the arm through Neutral, since the physical
-    # selector may report it briefly while moving from Drive/Reverse into Park.
-    if gear in (GearShifter.drive, GearShifter.reverse, GearShifter.manumatic):
-      self.experimental_epb_armed = True
-      self.experimental_epb_command_frames_left = 0
-    elif gear == GearShifter.park:
-      if (enabled and self.experimental_epb_supported and self.experimental_epb_armed and
-          CS.out.standstill and CS.out.brakePressed and not CS.out.parkingBrake):
-        self.experimental_epb_command_frames_left = EXPERIMENTAL_EPB_COMMAND_FRAMES
-      self.experimental_epb_armed = False
-    elif gear not in (GearShifter.neutral, GearShifter.unknown):
-      self.experimental_epb_armed = False
-
-    valid_command_state = (enabled and self.experimental_epb_supported and
-                           gear == GearShifter.park and CS.out.standstill and CS.out.brakePressed and
-                           not CS.out.parkingBrake)
-    if not valid_command_state:
-      self.experimental_epb_command_frames_left = 0
-
-    self.experimental_parking_brake_requesting = self.experimental_epb_command_frames_left > 0
-    send_command = self.experimental_parking_brake_requesting and self.frame % EXPERIMENTAL_EPB_STEP == 0
-    if send_command:
-      self.experimental_epb_command_frames_left -= 1
-    return send_command
 
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
-    experimental_epb_cmd = self._update_experimental_epb(CC_SP.subaruExperimentalAutoParkingBrake, CS)
 
     can_sends = []
 
@@ -154,27 +108,22 @@ class CarController(CarControllerBase):
         # and if the driver flips from opposing to helping mid-override it clears immediately rather
         # than waiting for torque to fall below _LOW. Direction-agnostic torque-magnitude exit still
         # applies too, so a driver who just relaxes (regardless of direction) always regains control.
-        #
-        # How control comes back is set by CC_SP.subaruOverrideTorqueBlend (see override_release.py):
-        # ease-back keeps this latch and ramps authority back in over ~1 s once it clears; torque blend
-        # replaces the latch with authority that fades as driver torque rises, and only drops the request
-        # once the driver has fully taken over (command already at the measured wheel, so no jerk).
         abs_driver_torque = abs(CS.out.steeringTorque)
         requested_motion = actuators.steeringAngleDeg - CS.out.steeringAngleDeg
         opposing = (not CC_SP.subaruDirectionalSteerOverride or abs(requested_motion) <= STEER_OVERRIDE_ANGLE_SIGN_FLOOR
                     or CS.out.steeringTorque * requested_motion < 0)
-        if CC_SP.subaruOverrideTorqueBlend:
-          authority = self.override_release.update(CC.latActive, False, CS.out.steeringTorque, opposing, True)
-          if authority <= 0.:
-            self.driver_override = True
-          elif authority >= TORQUE_BLEND_RESUME_AUTHORITY:
-            self.driver_override = False
-        else:
-          if abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH and opposing:
-            self.driver_override = True
-          elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
-            self.driver_override = False
-          authority = self.override_release.update(CC.latActive, self.driver_override, CS.out.steeringTorque, opposing, False)
+        # Filter only the partial blend. A deliberate override always releases on the raw sample.
+        blend = CC_SP.subaruOverrideTorqueBlend
+        strong_input = abs_driver_torque >= STEER_OVERRIDE_TORQUE_HIGH if blend else abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH
+        if strong_input and opposing:
+          self.driver_override = True
+        elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
+          self.driver_override = False
+
+        authority = 1.
+        if CC_SP.subaruOverrideEaseBack or blend:
+          authority = self.override_release.update(CC.latActive, self.driver_override, CS.out.steeringTorque, opposing,
+                                                   blend, CC_SP.subaruReturnToCenterActive)
         lat_active = CC.latActive and not self.driver_override
 
         # target between the measured wheel and the model angle; the usual rate limits below still apply
@@ -200,7 +149,7 @@ class CarController(CarControllerBase):
         # or exiting) wheel, which jerks the steering. Releasing only when the turn is genuinely
         # ending lets the command track the wheel back down smoothly. The yield resets on driver
         # override clearing too (lat_active, not CC.latActive) so the system resumes tracking as soon
-        # as the driver lets go; override_release eases that resume in rather than snapping back.
+        # as the driver lets go, with optional easing.
         if not lat_active:
           self.lkas_angle_yield = False
         elif not self.lkas_angle_yield:
@@ -306,11 +255,7 @@ class CarController(CarControllerBase):
           can_sends.append(subarucan.create_es_distance(self.packer, self.frame // 5, CS.es_distance_msg, 0, pcm_cancel_cmd,
                                                         self.CP.openpilotLongitudinalControl, cruise_brake > 0, cruise_throttle))
       else:
-        if experimental_epb_cmd:
-          can_sends.append(subarucan.create_es_distance(self.packer, CS.es_distance_msg["COUNTER"] + 1,
-                                                        CS.es_distance_msg, CanBus.alt, False,
-                                                        experimental_epb_cmd=True))
-        elif pcm_cancel_cmd:
+        if pcm_cancel_cmd:
           if not (self.CP.flags & SubaruFlags.HYBRID):
             bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
             can_sends.append(subarucan.create_es_distance(self.packer, CS.es_distance_msg["COUNTER"] + 1, CS.es_distance_msg, bus, pcm_cancel_cmd))
