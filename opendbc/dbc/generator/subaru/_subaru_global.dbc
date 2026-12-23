@@ -197,6 +197,13 @@ BO_ 940 BodyInfo: 8 XXX
  SG_ FOG_LIGHTS : 60|1@1+ (1,0) [0|1] "" XXX
  SG_ WIPERS : 62|1@0+ (1,0) [0|1] "" XXX
 
+BO_ 811 Brake_Status_2: 8 XXX
+ SG_ CHECKSUM : 0|8@1+ (1,0) [0|255] "" XXX
+ SG_ COUNTER : 8|4@1+ (1,0) [0|15] "" XXX
+ SG_ Signal1 : 12|23@1+ (1,0) [0|8388607] "" XXX
+ SG_ Parking_Brake : 35|1@1+ (1,0) [0|1] "" XXX
+ SG_ Signal2 : 36|28@1+ (1,0) [0|268435455] "" XXX
+
 BO_ 801 ES_DashStatus: 8 XXX
  SG_ CHECKSUM : 0|8@1+ (1,0) [0|255] "" XXX
  SG_ COUNTER : 8|4@1+ (1,0) [0|15] "" XXX

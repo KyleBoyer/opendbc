@@ -3,7 +3,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
@@ -20,12 +20,23 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
     self.angle_rate_calulator = CanSignalRateCalculator(50)
 
+  @staticmethod
+  def parse_gear_shifter(gear: str | None) -> structs.CarState.GearShifter:
+    # Global Subaru platforms report the selected ratio ("1" through "8")
+    # instead of "D" while the driver is using the manual shift controls.
+    if gear in ("1", "2", "3", "4", "5", "6", "7", "8"):
+      return structs.CarState.GearShifter.manumatic
+
+    return CarStateBase.parse_gear_shifter(gear)
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     cp_alt = can_parsers[Bus.alt]
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
+    if self.CP.carFingerprint == CAR.SUBARU_ASCENT_2023:
+      ret_sp.subaruEyesightSoftDisable = bool(cp_cam.vl["ES_DashStatus"]["Cruise_Soft_Disable"])
 
     throttle_msg = cp.vl["Throttle"] if not (self.CP.flags & SubaruFlags.HYBRID) else cp_alt.vl["Throttle_Hybrid"]
     ret.gasPressed = throttle_msg["Throttle_Pedal"] > 1e-5
@@ -34,6 +45,8 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     else:
       cp_brakes = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
       ret.brakePressed = cp_brakes.vl["Brake_Status"]["Brake"] == 1
+      if self.CP.carFingerprint == CAR.SUBARU_ASCENT_2023:
+        ret.parkingBrake = bool(cp.vl["Brake_Status_2"]["Parking_Brake"])
 
     cp_es_distance = cp_alt if self.CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID) else cp_cam
     if not (self.CP.flags & SubaruFlags.HYBRID):

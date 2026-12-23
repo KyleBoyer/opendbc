@@ -1,9 +1,10 @@
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, make_tester_present_msg
-from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
+from opendbc.car.subaru.override_release import TORQUE_BLEND_FULL, TORQUE_BLEND_START, OverrideRelease, blend_target
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
@@ -13,15 +14,80 @@ from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
 MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
 
+# Modern Subaru angle-LKAS EPS units hard-fault when an ACTIVE steering request reaches ~200 deg
+# (an independent tester confirmed 199 deg works, 200 deg faults; it is the requested LKAS_Output
+# that matters, not the measured wheel). This was first seen below 10 mph, but it also faults just
+# above 10 mph (observed at 11.2 mph), and a hard speed gate created a discontinuity: the clamp
+# released as speed crossed the gate, jerking the command up past 200 deg into the fault. So the
+# limit is enforced at ALL speeds (>=195 deg is only ever reachable in slow, sharp turns anyway).
+# Clamp the active request just under the limit so the wheel still steers to near full lock while
+# keeping LKAS_Request set (no request-bit chatter); only once the measured wheel itself reaches the
+# limit do we drop the request and track measured (heartbeat). Hysteresis on the release avoids chatter.
+LKAS_ANGLE_MAX_ACTIVE = 195.0    # deg; max active request magnitude
+LKAS_ANGLE_YIELD_RELEASE = 185.0  # deg; measured must fall below this to resume active control
+
+# Driver override: when the driver applies steering torque, stop actively requesting (track measured)
+# so they can steer freely - e.g. ease out of a turn the model still wants to hold. Hysteresis (release
+# below _LOW) prevents request chatter. Normal angle-LKAS steering keeps driver torque under ~80 (the
+# steeringPressed threshold), so STEER_OVERRIDE_TORQUE_HIGH is clearly a deliberate driver input.
+STEER_OVERRIDE_TORQUE_HIGH = TORQUE_BLEND_FULL  # enter override
+STEER_OVERRIDE_TORQUE_LOW = TORQUE_BLEND_START    # exit override
+
+# When directional override is enabled (CC_SP.subaruDirectionalSteerOverride), only treat torque that
+# opposes the requested motion (desired - measured, i.e. which way we're actually trying to move the
+# wheel from here) as an override - pushing hard in that same direction (helping) no longer drops the
+# active request. Comparing against raw desired angle instead of the delta would misclassify e.g.
+# unwind assistance: desired=100/measured=150 (unwinding toward 100) with the driver helping via
+# negative torque is genuinely assisting, even though desired_angle itself is still positive. Below
+# this much requested motion, direction is unreliable (steady-state tracking / straight-ahead noise),
+# so fall back to magnitude-only gating.
+STEER_OVERRIDE_ANGLE_SIGN_FLOOR = 5.0  # deg
+
+# LKAS_Output CAN scaling: 0.01 deg/unit. Panda rate-limits the CAN-quantized command, so the
+# controller must reason in the same quantized space (a float command of 0.004 deg becomes 0 on the
+# wire, and panda's reference is that 0, not our float state).
+LKAS_ANGLE_CAN_QUANT = 0.01  # deg per CAN unit
+
+
+def _panda_angle_rate_clamp(apply_angle: float, apply_angle_last: float, v_ego: float) -> float:
+  """Mirror panda's steer_angle_cmd_checks() rate bounds so an active frame can never be blocked.
+
+  apply_std_steer_angle_limits() classifies a step off exactly-zero as wind UP (0.8 deg/frame at
+  highway speed), but panda at a zero last-command allows only the DOWN rate (0.4 deg/frame) in both
+  directions ("allow down limits at zero"). A re-engagement whose last (inactive, measured-tracking)
+  command quantized to exactly 0 on CAN could therefore emit a first frame panda rejects. Panda then
+  re-anchors its reference to the measured angle while this controller keeps ramping toward the model
+  desired, so EVERY subsequent frame is also rejected: the EPS loses its ES_LKAS_ANGLE heartbeat and
+  hard-faults (Steer_Error_1) after ~300 ms. Observed on-road at 60 mph: re-engage from 0.00 deg,
+  first command 0.80 deg, 15 consecutive blocked frames, permanent EPS fault.
+
+  Panda's bounds are built from its CAN-quantized last command with a -1 m/s speed fudge and +1 CAN
+  unit of margin, so clamping here to the UNfudged bounds around the same quantized reference is
+  strictly tighter than what panda allows - a frame we emit can never violate, which also prevents
+  the controller/panda reference divergence that made the block self-sustaining.
+  """
+  quant_last = round(apply_angle_last / LKAS_ANGLE_CAN_QUANT) * LKAS_ANGLE_CAN_QUANT
+  limits = CarControllerParams.ANGLE_LIMITS
+  rate_up = np.interp(v_ego, limits.ANGLE_RATE_LIMIT_UP[0], limits.ANGLE_RATE_LIMIT_UP[1])
+  rate_down = np.interp(v_ego, limits.ANGLE_RATE_LIMIT_DOWN[0], limits.ANGLE_RATE_LIMIT_DOWN[1])
+  highest = quant_last + (rate_up if quant_last > 0 else rate_down)
+  lowest = quant_last - (rate_down if quant_last >= 0 else rate_up)
+  return float(np.clip(apply_angle, lowest, highest))
+
 
 class CarController(CarControllerBase, SnGCarController):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     SnGCarController.__init__(self, CP, CP_SP)
     self.apply_torque_last = 0
+    self.apply_steer_last = 0
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
+
+    self.lkas_angle_yield = False
+    self.driver_override = False
+    self.override_release = OverrideRelease()
 
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
@@ -35,30 +101,103 @@ class CarController(CarControllerBase, SnGCarController):
 
     # *** steering ***
     if (self.frame % self.p.STEER_STEP) == 0:
-      apply_torque = int(round(actuators.torque * self.p.STEER_MAX))
+      apply_steer = 0
+      apply_torque = 0
+      if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+        # Driver override: once the driver applies steering torque, stop actively requesting so they
+        # can steer freely (e.g. ease out of a turn the model still wants to hold). Hysteresis.
+        # When directional override is on, only torque that opposes the requested motion counts -
+        # pushing hard the same way we're already trying to move (helping) never latches an override,
+        # and if the driver flips from opposing to helping mid-override it clears immediately rather
+        # than waiting for torque to fall below _LOW. Direction-agnostic torque-magnitude exit still
+        # applies too, so a driver who just relaxes (regardless of direction) always regains control.
+        abs_driver_torque = abs(CS.out.steeringTorque)
+        requested_motion = actuators.steeringAngleDeg - CS.out.steeringAngleDeg
+        opposing = (not CC_SP.subaruDirectionalSteerOverride or abs(requested_motion) <= STEER_OVERRIDE_ANGLE_SIGN_FLOOR
+                    or CS.out.steeringTorque * requested_motion < 0)
+        # Filter only the partial blend. A deliberate override always releases on the raw sample.
+        blend = CC_SP.subaruOverrideTorqueBlend
+        strong_input = abs_driver_torque >= STEER_OVERRIDE_TORQUE_HIGH if blend else abs_driver_torque > STEER_OVERRIDE_TORQUE_HIGH
+        if strong_input and opposing:
+          self.driver_override = True
+        elif abs_driver_torque < STEER_OVERRIDE_TORQUE_LOW or not opposing:
+          self.driver_override = False
 
-      # limits due to driver torque
+        authority = 1.
+        if CC_SP.subaruOverrideEaseBack or blend:
+          authority = self.override_release.update(CC.latActive, self.driver_override, CS.out.steeringTorque, opposing,
+                                                   blend, CC_SP.subaruReturnToCenterActive)
+        lat_active = CC.latActive and not self.driver_override
 
-      new_torque = int(round(apply_torque))
-      apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.p)
+        # target between the measured wheel and the model angle; the usual rate limits below still apply
+        target_angle = actuators.steeringAngleDeg
+        if lat_active and authority < 1.:
+          target_angle = blend_target(actuators.steeringAngleDeg, CS.out.steeringAngleDeg, authority)
 
-      if not CC.latActive:
-        apply_torque = 0
+        apply_steer = apply_std_steer_angle_limits(target_angle, self.apply_steer_last, CS.out.vEgoRaw,
+                                                   CS.out.steeringAngleDeg, lat_active, CarControllerParams.ANGLE_LIMITS)
+        apply_steer_req = lat_active
 
-      if self.CP.flags & SubaruFlags.PREGLOBAL:
-        can_sends.append(subarucan.create_preglobal_steering_control(self.packer, self.frame // self.p.STEER_STEP, apply_torque, CC.latActive))
+        # Never actively request an angle the EPS will fault on (enforced at all speeds to avoid a
+        # speed-gate discontinuity). Clamping rather than dropping the request lets the wheel keep
+        # steering to the limit without request-bit chatter.
+        if lat_active:
+          apply_steer = _panda_angle_rate_clamp(apply_steer, self.apply_steer_last, CS.out.vEgoRaw)
+          apply_steer = float(np.clip(apply_steer, -LKAS_ANGLE_MAX_ACTIVE, LKAS_ANGLE_MAX_ACTIVE))
+
+        # Once the measured wheel reaches the limit, stop actively requesting and track the measured
+        # angle (heartbeat) so we don't fight the wheel at full lock. Hold the yield until BOTH the
+        # model request and the measured wheel fall below the release angle: releasing while the model
+        # still wants a large angle re-engages an active command that pushes against the (overshooting
+        # or exiting) wheel, which jerks the steering. Releasing only when the turn is genuinely
+        # ending lets the command track the wheel back down smoothly. The yield resets on driver
+        # override clearing too (lat_active, not CC.latActive) so the system resumes tracking as soon
+        # as the driver lets go, with optional easing.
+        if not lat_active:
+          self.lkas_angle_yield = False
+        elif not self.lkas_angle_yield:
+          if abs(CS.out.steeringAngleDeg) >= LKAS_ANGLE_MAX_ACTIVE:
+            self.lkas_angle_yield = True
+        elif max(abs(actuators.steeringAngleDeg), abs(CS.out.steeringAngleDeg)) < LKAS_ANGLE_YIELD_RELEASE:
+          self.lkas_angle_yield = False
+
+        if not lat_active or self.lkas_angle_yield:
+          # panda bounds inactive commands to +/-(max_angle + 1 unit); a wheel physically past
+          # STEER_ANGLE_MAX would otherwise get these heartbeats blocked too (same EPS timeout fault)
+          apply_steer = float(np.clip(CS.out.steeringAngleDeg,
+                                      -CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                                      CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX))
+          apply_steer_req = False
+
+        can_sends.append(subarucan.create_steering_control_angle(self.packer, apply_steer, apply_steer_req))
+        self.apply_steer_last = apply_steer
+
+      # torque-based steering
       else:
-        apply_steer_req = CC.latActive
+        apply_torque = int(round(actuators.torque * self.p.STEER_MAX))
 
-        if self.CP.flags & SubaruFlags.STEER_RATE_LIMITED:
-          # Steering rate fault prevention
-          self.steer_rate_counter, apply_steer_req = \
-            common_fault_avoidance(abs(CS.out.steeringRateDeg) > MAX_STEER_RATE, apply_steer_req,
-                                   self.steer_rate_counter, MAX_STEER_RATE_FRAMES)
+        # limits due to driver torque
 
-        can_sends.append(subarucan.create_steering_control(self.packer, apply_torque, apply_steer_req))
+        new_torque = int(round(apply_torque))
+        apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.p)
 
-      self.apply_torque_last = apply_torque
+        if not CC.latActive:
+          apply_torque = 0
+
+        if self.CP.flags & SubaruFlags.PREGLOBAL:
+          can_sends.append(subarucan.create_preglobal_steering_control(self.packer, self.frame // self.p.STEER_STEP, apply_torque, CC.latActive))
+        else:
+          apply_steer_req = CC.latActive
+
+          if self.CP.flags & SubaruFlags.STEER_RATE_LIMITED:
+            # Steering rate fault prevention
+            self.steer_rate_counter, apply_steer_req = \
+              common_fault_avoidance(abs(CS.out.steeringRateDeg) > MAX_STEER_RATE, apply_steer_req,
+                                    self.steer_rate_counter, MAX_STEER_RATE_FRAMES)
+
+          can_sends.append(subarucan.create_steering_control(self.packer, apply_torque, apply_steer_req))
+
+        self.apply_torque_last = apply_torque
 
     # *** longitudinal ***
 
@@ -142,8 +281,11 @@ class CarController(CarControllerBase, SnGCarController):
     can_sends.extend(SnGCarController.create_stop_and_go(self, self.packer, CC, CS, self.frame))
 
     new_actuators = actuators.as_builder()
-    new_actuators.torque = self.apply_torque_last / self.p.STEER_MAX
-    new_actuators.torqueOutputCan = self.apply_torque_last
+    if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+      new_actuators.steeringAngleDeg = self.apply_steer_last
+    else:
+      new_actuators.torque = self.apply_torque_last / self.p.STEER_MAX
+      new_actuators.torqueOutputCan = self.apply_torque_last
 
     self.frame += 1
     return new_actuators, can_sends
