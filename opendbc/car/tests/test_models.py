@@ -35,6 +35,7 @@ ANGLE_DEG_TO_CAN = {
   "tesla": -10,
   "toyota": 17.452007,
   "nissan": 100,
+  "subaru": 100,
   "psa": 10,
 }
 
@@ -464,7 +465,7 @@ class TestCarModelBase(unittest.TestCase):
         if button_enable and not mismatch:
           self.safety.set_controls_allowed(False)
 
-      if self.CP.brand == "honda":
+      if self.CP.brand == "honda" or (self.CP.brand == "subaru" and self.CP.steerControlType == SteerControlType.angle):
         checks["mainOn"] += CS.cruiseState.available != self.safety.get_acc_main_on()
       CS_prev = CS
 
